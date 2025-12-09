@@ -3,13 +3,7 @@
   "name": "NetTrack",
   "version": "1.0.0",
   "description": "Track time spent waiting for web requests to load, grouped by browser tab domain",
-  "permissions": [
-    "webRequest",
-    "webNavigation",
-    "scripting",
-    "storage",
-    "tabs"
-  ],
+  "permissions": ["webNavigation", "scripting", "storage", "tabs", "alarms"],
   "host_permissions": ["<all_urls>"],
   "background": {
     "service_worker": "background.js"

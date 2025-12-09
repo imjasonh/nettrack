@@ -8,20 +8,38 @@ let focusedWindowId = null;
 // Track page visit sessions (time spent on page while focused)
 const pageSessions = new Map(); // tabId -> {startTime, url, host}
 
-// Store when we last cleaned up old data
-let lastCleanupTime = 0;
-const CLEANUP_INTERVAL = 60 * 60 * 1000; // 1 hour
+// Constants
 const DATA_RETENTION_DAYS = 30;
+const CLEANUP_ALARM_NAME = "nettrack-cleanup";
 
-// Initialize database
-let dbReady = false;
-db.init()
+// Restore service worker state on startup
+(async () => {
+  const state = await chrome.storage.local.get([
+    "focusedTabId",
+    "focusedWindowId",
+  ]);
+  if (state.focusedTabId) focusedTabId = state.focusedTabId;
+  if (state.focusedWindowId) focusedWindowId = state.focusedWindowId;
+})();
+
+// Persist service worker state
+async function persistState() {
+  await chrome.storage.local.set({
+    focusedTabId,
+    focusedWindowId,
+  });
+}
+
+// Initialize database - use promise to handle race conditions
+const dbInitPromise = db
+  .init()
   .then(() => {
-    dbReady = true;
     console.log("NetTrack database initialized");
+    return db;
   })
   .catch((err) => {
     console.error("Failed to initialize database:", err);
+    throw err;
   });
 
 // End a page session and store the record
@@ -64,6 +82,8 @@ async function startPageSession(tabId) {
       host: host,
     });
   } catch (e) {
+    // Clean up if tab was closed during operation
+    pageSessions.delete(tabId);
     console.error("Error starting page session:", e);
   }
 }
@@ -77,6 +97,7 @@ chrome.tabs.onActivated.addListener(async (activeInfo) => {
 
   focusedTabId = activeInfo.tabId;
   focusedWindowId = activeInfo.windowId;
+  await persistState();
 
   // Start session for newly focused tab
   await startPageSession(focusedTabId);
@@ -179,9 +200,11 @@ chrome.webNavigation.onCompleted.addListener(async (details) => {
         target: { tabId: details.tabId },
         func: () => {
           const timing = performance.getEntriesByType("navigation")[0];
-          if (timing) {
+          if (timing && timing.loadEventEnd > 0) {
+            // Use performance.timeOrigin to get actual start time
+            const actualStartTime = performance.timeOrigin + timing.fetchStart;
             return {
-              startTime: timing.fetchStart,
+              startTime: actualStartTime,
               duration: timing.loadEventEnd - timing.fetchStart,
             };
           }
@@ -195,7 +218,7 @@ chrome.webNavigation.onCompleted.addListener(async (details) => {
           // Only record if we have valid timing data
           if (timingData.duration > 0) {
             const record = {
-              request_started: Date.now() - timingData.duration,
+              request_started: Math.round(timingData.startTime),
               browser_host: browserHost,
               resource_host: browserHost,
               milliseconds: Math.round(timingData.duration),
@@ -203,7 +226,6 @@ chrome.webNavigation.onCompleted.addListener(async (details) => {
             };
 
             await storeRecord(record);
-            await checkCleanup();
           }
         }
       })
@@ -222,35 +244,27 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
 
 // Store a record in IndexedDB
 async function storeRecord(record) {
-  if (!dbReady) {
-    console.warn("Database not ready, skipping record");
-    return;
-  }
-
   try {
+    await dbInitPromise;
     await db.addRequest(record);
   } catch (e) {
     console.error("Error storing record:", e);
   }
 }
 
-// Check if cleanup is needed
-async function checkCleanup() {
-  const now = Date.now();
-  if (now - lastCleanupTime > CLEANUP_INTERVAL) {
-    lastCleanupTime = now;
+// Setup chrome.alarms for periodic cleanup
+chrome.alarms.create(CLEANUP_ALARM_NAME, { periodInMinutes: 60 });
+
+chrome.alarms.onAlarm.addListener(async (alarm) => {
+  if (alarm.name === CLEANUP_ALARM_NAME) {
     await cleanupOldData();
   }
-}
+});
 
 // Clean up data older than 30 days
 async function cleanupOldData() {
-  if (!dbReady) {
-    console.warn("Database not ready, skipping cleanup");
-    return;
-  }
-
   try {
+    await dbInitPromise;
     const cutoffTime = Date.now() - DATA_RETENTION_DAYS * 24 * 60 * 60 * 1000;
     const deletedCount = await db.deleteOlderThan(cutoffTime);
 
@@ -262,7 +276,7 @@ async function cleanupOldData() {
   }
 }
 
-// Initialize cleanup timer on extension install/update
-chrome.runtime.onInstalled.addListener(() => {
-  lastCleanupTime = Date.now();
+// Run cleanup on extension install/update
+chrome.runtime.onInstalled.addListener(async () => {
+  await cleanupOldData();
 });
