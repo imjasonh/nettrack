@@ -2,6 +2,9 @@
 
 Chrome extension that tracks page load times and shows how much time you spend waiting for pages to load.
 
+<img src="./bar.png" width=400px />
+<img src="./pie.png" width=400px />
+
 ## What It Tracks
 
 - **Page Load Times**: Measures actual navigation time using the Performance API
